@@ -1092,14 +1092,30 @@ static VOID IrisIrqWorker(PVOID Ctx) {
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
+/* Across D3->D0 sleep, verify/re-program our arb-owned CB context if SCTLR.M reset, and restore ACTLR.
+ * (uke SM7675 APPS SMMU is programmed through the ArmSmmu4K kit / ArmSmmu4K RO window, unlike the
+ *  SM8550 apps_smmu_route path in the upstream tree.) */
+static void iris_smmu_resume_restore(IRIS_EXT *e) {
+    if (!e->smmu_cb_va || !e->smmu_gr_va || !e->mmu.programmed || e->mmu.poisoned) return;
+    if ((rd32(e->smmu_cb_va, 0x00U) & 1U) == 0U) {
+        const ArmSmmu4KIo kit = { e, (size_t)APPS_SMMU_WINDOW_BYTES, cb_kit_rd32, cb_kit_rd64, cb_kit_wr32, cb_kit_wr64, cb_kit_barrier };
+        e->mmu.programmed = false;
+        if (qcom_iris_mmu_program(&e->mmu, &kit, e->smmu_cb_idx, e->smmu_asid, IRIS_SMMU_POLL_BUDGET) != 0) {
+            return;
+        }
+    }
+    if (rd32(e->smmu_cb_va, 0x04U) != 0x103U) {
+        wr32(e->smmu_cb_va, 0x04U, 0x103U);
+    }
+}
+
 static VOID IrisPmWorker(PVOID Ctx) {
     IRIS_EXT *e = (IRIS_EXT *)Ctx;
     while (!__atomic_load_n(&e->stop_req, __ATOMIC_ACQUIRE)) {
         if (__atomic_exchange_n(&e->pm_resume_pending, 0, __ATOMIC_ACQ_REL)) {
             iris_lock(e);
-            if (!e->power_d3 && e->smmu_va && e->mmu.programmed) {
-                const struct sm8550_apps_smmu_io sio = { e, cb_smmu_rd, cb_smmu_wr };
-                (void)sm8550_apps_smmu_route(&sio, &e->smmu_dom);
+            if (!e->power_d3) {
+                iris_smmu_resume_restore(e);
             }
             iris_unlock(e);
         }
@@ -1288,10 +1304,7 @@ static void sess_failed_cb(void *ctx, struct qcom_iris_session *s, uint32_t err)
 static int iris_ensure_core_ready(IRIS_EXT *e) {
     if (!e->hw_ready || e->power_d3) return -19;
     if (__atomic_exchange_n(&e->pm_resume_pending, 0, __ATOMIC_ACQ_REL)) {
-        if (e->smmu_va && e->mmu.programmed) {
-            const struct sm8550_apps_smmu_io sio = { e, cb_smmu_rd, cb_smmu_wr };
-            (void)sm8550_apps_smmu_route(&sio, &e->smmu_dom);
-        }
+        iris_smmu_resume_restore(e);
     }
     if (e->core.state == QcomIrisCoreError) {
         qcom_iris_core_recover(&e->core);
@@ -2494,7 +2507,16 @@ static NTSTATUS IrisStartDevice(IRIS_EXT *e, const CM_RES_LIST_MIN *trans) {
     e->sess_ops.settings_change = sess_sc_cb;
     e->sess_ops.failed          = sess_failed_cb;
 
-    NTSTATUS arb_st = UkeArbBridgeConnect(&e->arb, 3000U);
+    /* uke-soc-arb can still be initialising its device interface when this ACPI child starts:
+     * DependOnService only orders SCM service starts, not the arb interface accepting clients.
+     * Without a retry a cold boot sometimes leaves the VPU dead until a manual device restart
+     * (IRIS_ARB_CONNECT st=0xC00000A3). Retry briefly (~5 s) so the first boot is reliable. */
+    NTSTATUS arb_st = STATUS_UNSUCCESSFUL;
+    for (unsigned arb_try = 0U; arb_try < 20U; ++arb_try) {
+        arb_st = UkeArbBridgeConnect(&e->arb, 500U);
+        if (NT_SUCCESS(arb_st)) break;
+        sleep_ms(250U);
+    }
     klog_str(&g_IrisLog, "IRIS_ARB_CONNECT: st="); klog_hex32(&g_IrisLog, (uint32_t)arb_st);
     klog_str(&g_IrisLog, " ch="); klog_u32(&g_IrisLog, e->arb.ClientHandle);
     klog_nl(&g_IrisLog);

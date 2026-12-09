@@ -1,4 +1,4 @@
-/*
+﻿/*
  * WinQcomIrisMft.c - Native Windows 11 ARM64 Media Foundation Hardware Video Decoder & Encoder MFT
  * + D3D11VA Hardware Video Decoder Bridge backed by QcomIris.sys (\\.\QcomIris, SM8550 Iris v3 VPU).
  *
@@ -2646,7 +2646,7 @@ STDAPI DllRegisterServer(void) {
     if (!pReg) return E_FAIL;
     if (pStart) (void)pStart(0x00020070U, 0U);
     HRESULT hr1 = pReg(CLSID_QcomIrisH264Decoder, MFT_CATEGORY_VIDEO_DECODER_g, dec_name,
-                       0x00000001U /* MFT_ENUM_FLAG_SYNCMFT */,
+                       0x00000005U /* MFT_ENUM_FLAG_SYNCMFT */,
                        (UINT32)(sizeof(dec_in) / sizeof(dec_in[0])), dec_in, 2U, dec_out, NULL);
     HRESULT hr2 = pReg(CLSID_QcomIrisH264Encoder, MFT_CATEGORY_VIDEO_ENCODER_g, enc_name,
                        0x00000001U /* MFT_ENUM_FLAG_SYNCMFT */, 4U, enc_in, 2U, enc_out, NULL);
@@ -2663,3 +2663,4 @@ STDAPI DllUnregisterServer(void) {
     return (hr1 < 0) ? hr1 : hr2;
 }
 #endif
+
