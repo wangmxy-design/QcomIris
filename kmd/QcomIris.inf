@@ -4,7 +4,7 @@ Class       = MEDIA
 ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider    = %Mfg%
 CatalogFile = QcomIris.cat
-DriverVer   = 12/08/2026,2.6.1.0
+DriverVer   = 12/09/2026,2.6.1.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -52,5 +52,5 @@ ServiceBinary = %13%\QcomIris.sys
 [Strings]
 Mfg      = "Xiaomi / Qualcomm"
 DiskName = "QcomIris Installation Disk"
-DevDesc  = "Qualcomm SM7675 Iris v3 Hardware Video Decoder & Encoder"
-SvcDesc  = "Qualcomm SM7675 Iris v3 Video Codec Service"
+DevDesc  = "Xiaomi Pad 7 SM7675 Iris v3 Hardware Video Decoder & Encoder"
+SvcDesc  = "Xiaomi Pad 7 SM7675 Iris v3 Video Codec Service"
