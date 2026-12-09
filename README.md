@@ -39,16 +39,53 @@ uke modifications are listed in [NOTICE.md](NOTICE.md).
   - ACPI match `ACPI\QCOM0733` and `ACPI\UKEV0001`; INF `DriverVer 12/09/2026, 2.6.1.0`.
   - Chinese redistribution notice kept from upstream.
 
-## Building
+## Building (clean checkout)
 
-Requirements: Windows x64 host, MSVC 14.51 + Windows SDK/WDK 10.0.26100, ARM64 cross tools.
+Requirements: Windows x64 host with **llvm-mingw** 20261117+ (UCRT, x86_64 host, `aarch64-w64-mingw32` and
+`i686-w64-mingw32` targets) and Python 3. A local WDK is **not** required: the freestanding NT kernel
+headers live in [`thirdparty/win_nt_kit/`](thirdparty/win_nt_kit) (vendored from
+[`SharkyWoA/SM8550Kit`](https://github.com/SharkyWoA/SM8550Kit), AGPL-3.0-or-later, see its NOTICE).
 
-- **Kernel driver**: build `kmd/` as a KMDF ARM64 driver (`QcomIris.sys`) with the WDK project/kits under
-  `kits/sm7675` and `kits/ArmSmmu4K/`. The resulting SYS must be signed (test signing is acceptable on a
-  development device).
-- **MFT**: build `mft/` twice — ARM64X hybrid (`WinQcomIrisMft.dll`) and x86 (`WinQcomIrisMft_x86.dll`).
-- **Package**: `kmd/QcomIris.inf` installs `QcomIris.sys` (destination `%13%` = `System32\drivers`) and both
-  MFT DLLs; sign the SYS/CAT with your test certificate before deploying.
+```powershell
+# Kernel driver (ARM64, KMDF/WDM): build/out/QcomIris.sys
+powershell -ExecutionPolicy Bypass -File tools/build_kmd.ps1 -LlvmMingwBin C:\llvm-mingw\bin
+
+# Test-signed (development device)
+powershell -ExecutionPolicy Bypass -File tools/build_kmd.ps1 -LlvmMingwBin C:\llvm-mingw\bin `
+    -Sign -CertThumbprint <SHA1>
+
+# Media Foundation Transform: build/mft/WinQcomIrisMft.dll (ARM64X)
+#                            build/mft/WinQcomIrisMft_x86.dll (x86 WOW64)
+powershell -ExecutionPolicy Bypass -File tools/build_mft.ps1 -LlvmMingwBin C:\llvm-mingw\bin
+```
+
+Reference (unsigned) results on this device's toolchain:
+
+| Artifact | Size |
+|---|---|
+| `build/out/QcomIris.sys` (unsigned) | 143,360 B |
+| `build/mft/WinQcomIrisMft.dll` (ARM64X) | 192,512 B |
+| `build/mft/WinQcomIrisMft_x86.dll` (x86) | 83,456 B |
+
+The MFT build recipe is the same one used by `.github/workflows/ci.yml`.
+
+### Packaging
+
+For a driver package, stage `QcomIris.inf`, `QcomIris.sys`, `WinQcomIrisMft.dll` and
+`WinQcomIrisMft_x86.dll` in one directory, generate a catalog with the WDK `Inf2Cat`
+(`/os:10_VB_ARM64`), then sign the `.cat` (and the `.sys`) with your test certificate.
+`pnputil /add-driver ... /install` will then bind the package to `ACPI\QCOM0733`.
+
+## Firmware (not distributed)
+
+The VPU firmware is Qualcomm material extracted from the stock Xiaomi Pad 7 firmware and is **not**
+part of this repository. `kmd/QcomIris.c` loads it from:
+
+```text
+C:\Windows\System32\drivers\WinUkeFw\fw_video\vpu30_2v.mbn
+```
+
+Stage that file (PAS 9, SM7675 `vpu30_2v`) before the first start of the driver.
 
 ## Installing on the Pad 7
 

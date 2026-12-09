@@ -14,3 +14,4 @@ out/
 *.pfx
 *.log
 __pycache__/
+build/
