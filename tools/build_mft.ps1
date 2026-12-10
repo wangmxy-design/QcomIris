@@ -26,7 +26,7 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $arm = Join-Path $TC 'aarch64-w64-mingw32-clang.exe'
 $i686 = Join-Path $TC 'i686-w64-mingw32-clang.exe'
 $inc = @('-Ikmd','-Imft','-Iinclude')
-$common = @('-shared','-O2','-fno-stack-protector','-Wall','-Wextra','-Werror','-static-libgcc','-Wl,--subsystem,windows','-lkernel32')
+$common = @('-shared','-O2','-fno-stack-protector','-Wall','-Wextra','-Werror','-static-libgcc','-Wl,--subsystem,windows','-lkernel32','-lmfplat')
 $def = 'mft/WinQcomIrisMft.def'
 $src = 'mft/WinQcomIrisMft.c'
 

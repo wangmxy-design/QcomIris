@@ -1,4 +1,4 @@
-﻿/*
+/*
  * WinQcomIrisMft.c - Native Windows 11 ARM64 Media Foundation Hardware Video Decoder & Encoder MFT
  * + D3D11VA Hardware Video Decoder Bridge backed by QcomIris.sys (\\.\QcomIris, SM8550 Iris v3 VPU).
  *
@@ -10,6 +10,8 @@
  * Zero-CRT freestanding ARM64 Windows DLL (cross-compiled cleanly with Clang + lld-link).
  */
 #include <stdint.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stddef.h>
 #include "win_iris_ioctl.h"
 #include "iris_bitstream_norm.h"
@@ -111,7 +113,14 @@ DLLIMPORT BOOL   WINAPI CloseHandle(HANDLE hObject);
 DLLIMPORT BOOL   WINAPI DeviceIoControl(HANDLE hDev, DWORD dwCode, LPVOID lpIn, DWORD nIn, LPVOID lpOut, DWORD nOut, DWORD *lpRet, LPVOID lpOvl);
 DLLIMPORT DWORD  WINAPI GetModuleFileNameW(HMODULE hMod, WCHAR *lpBuf, DWORD nSize);
 DLLIMPORT HANDLE WINAPI LoadLibraryW(const WCHAR *lpLibFileName);
+DLLIMPORT HANDLE WINAPI CreateEventW(LPVOID lpAttr, BOOL bManual, BOOL bInit, const WCHAR *lpName);
+DLLIMPORT BOOL   WINAPI SetEvent(HANDLE h);
+DLLIMPORT DWORD  WINAPI WaitForSingleObject(HANDLE h, DWORD ms);
+DLLIMPORT void   WINAPI Sleep(DWORD ms);
+typedef DWORD (WINAPI *PTHREAD_START)(LPVOID);
+DLLIMPORT HANDLE WINAPI CreateThread(LPVOID lpAttr, size_t cbStack, PTHREAD_START fn, LPVOID arg, DWORD flags, DWORD *tid);
 DLLIMPORT void  *WINAPI GetProcAddress(HANDLE hModule, const char *lpProcName);
+DLLIMPORT HRESULT WINAPI MFCreateMediaEvent(int32_t met, const GUID *ext, HRESULT hr, const void *pv, void **ev);
 
 typedef struct _MFT_REGISTER_TYPE_INFO { GUID guidMajorType; GUID guidSubtype; } MFT_REGISTER_TYPE_INFO;
 typedef int32_t (WINAPI *PFN_RegCreateKeyExW)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, LPVOID, HANDLE *, DWORD *);
@@ -119,6 +128,8 @@ typedef int32_t (WINAPI *PFN_RegSetValueExW)(HANDLE, const WCHAR *, DWORD, DWORD
 typedef int32_t (WINAPI *PFN_RegCloseKey)(HANDLE);
 typedef HRESULT (WINAPI *PFN_MFCreateMediaType)(void **);
 typedef HRESULT (WINAPI *PFN_MFCreateAttributes)(void **, UINT32);
+typedef HRESULT (WINAPI *PFN_MFCreateEventQueue)(void **);
+typedef HRESULT (WINAPI *PFN_MFCreateMediaEvent)(int32_t, const GUID *, HRESULT, const void *, void **);
 typedef HRESULT (WINAPI *PFN_MFStartup)(ULONG, DWORD);
 typedef HRESULT (WINAPI *PFN_MFShutdown)(void);
 typedef HRESULT (WINAPI *PFN_MFTRegister)(GUID, GUID, WCHAR *, UINT32, UINT32, MFT_REGISTER_TYPE_INFO *, UINT32, MFT_REGISTER_TYPE_INFO *, void *);
@@ -134,6 +145,20 @@ static PFN_MFCreateMediaType dyn_MFCreateMediaType(void) {
 static PFN_MFCreateAttributes dyn_MFCreateAttributes(void) {
     if (!g_hMfPlat) g_hMfPlat = LoadLibraryW(L"mfplat.dll");
     return g_hMfPlat ? (PFN_MFCreateAttributes)GetProcAddress(g_hMfPlat, "MFCreateAttributes") : NULL;
+}
+typedef HRESULT (WINAPI *PFN_MFCreateAsyncResult)(void *, void *, void *, void **);
+typedef HRESULT (WINAPI *PFN_MFInvokeCallback)(void *);
+static PFN_MFCreateAsyncResult dyn_MFCreateAsyncResult(void) {
+    if (!g_hMfPlat) g_hMfPlat = LoadLibraryW(L"mfplat.dll");
+    return g_hMfPlat ? (PFN_MFCreateAsyncResult)GetProcAddress(g_hMfPlat, "MFCreateAsyncResult") : NULL;
+}
+static PFN_MFInvokeCallback dyn_MFInvokeCallback(void) {
+    if (!g_hMfPlat) g_hMfPlat = LoadLibraryW(L"mfplat.dll");
+    return g_hMfPlat ? (PFN_MFInvokeCallback)GetProcAddress(g_hMfPlat, "MFInvokeCallback") : NULL;
+}
+static void *dyn_MFCreateEventQueue(void) {
+    if (!g_hMfPlat) g_hMfPlat = LoadLibraryW(L"mfplat.dll");
+    return g_hMfPlat ? (void *)GetProcAddress(g_hMfPlat, "MFCreateEventQueue") : NULL;
 }
 #ifndef __MINGW32__
 void *memset(void *d, int v, size_t n) { uint8_t *p=(uint8_t*)d; for(size_t i=0;i<n;i++) p[i]=(uint8_t)v; return d; }
@@ -204,6 +229,7 @@ static const GUID MFSampleExtension_CleanPoint_g        = { 0x9CDF01D8U, 0xA0F0U
 static const GUID MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE_g   = { 0x53476A11U, 0x3F13U, 0x49FBU, {0xAC,0x42,0xEE,0x27,0x33,0xC9,0x67,0x41} };
 static const GUID MF_SA_D3D11_AWARE_g                   = { 0x206B4FC8U, 0xFCF9U, 0x4C51U, {0xAF,0xE3,0x97,0x64,0x36,0x9E,0x33,0xA0} };
 static const GUID MF_TRANSFORM_ASYNC_g                  = { 0xF81A699AU, 0x649AU, 0x497DU, {0x8C,0x73,0x29,0xF8,0xFE,0xD6,0xAD,0x7A} };
+static const GUID IID_IMFMediaEventGenerator_g          = { 0x2CD0BD52U, 0xBCD5U, 0x4B89U, { 0xB6,0x2C,0xEA,0xDC,0x0C,0x03,0x1E,0x7D } };
 
 #define QCOM_MFT_MESSAGE_SET_D3D_MANAGER 0x00000002U
 
@@ -1508,6 +1534,30 @@ static IrisMft *iris_mft_create(void) {
     return m;
 }
 
+typedef struct IMFMediaEventQueueVtbl {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    HRESULT (WINAPI *GetEvent)(void *, DWORD, void **);
+    HRESULT (WINAPI *BeginGetEvent)(void *, void *, void *);
+    HRESULT (WINAPI *EndGetEvent)(void *, void *, void **);
+    HRESULT (WINAPI *QueueEvent)(void *, void *);
+} IMFMediaEventQueueVtbl;
+typedef struct IMFMediaEventQueue { const IMFMediaEventQueueVtbl *lpVtbl; } IMFMediaEventQueue;
+
+typedef struct IMFMediaEventGeneratorVtbl {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    HRESULT (WINAPI *GetEvent)(void *, DWORD, void **);
+    HRESULT (WINAPI *BeginGetEvent)(void *, void *, void *);
+    HRESULT (WINAPI *EndGetEvent)(void *, void *, void **);
+    HRESULT (WINAPI *QueueEvent)(void *, int32_t, const GUID *, HRESULT, void *);
+} IMFMediaEventGeneratorVtbl;
+
+struct IrisEncMft;
+typedef struct IrisEncEvent { const IMFMediaEventGeneratorVtbl *lpVtbl; struct IrisEncMft *owner; } IrisEncEvent;
+
 /* ============================================================================
  * Hardware Video Encoder MFT (CLSID_QcomIrisH264Encoder, MFT_CATEGORY_VIDEO_ENCODER)
  * NV12 / IYUV / I420 / P010 -> H.264 / HEVC Annex-B via \\.\QcomIris (HFI Gen2)
@@ -1553,7 +1603,25 @@ typedef struct IrisEncMft {
     uint8_t *out_bs;
     size_t   out_bs_cap;
     uint32_t out_bs_len;
+    uint8_t *seq_hdr;        /* MF_MT_MPEG_SEQUENCE_HEADER (SPS/PPS) */
+    uint32_t seq_hdr_len;
+    IMFMediaEventQueue *event_queue;
+    IrisEncEvent event;
+    HANDLE wake_event;
+    HANDLE event_thread;
+    volatile long event_stop;
+    volatile long pending_need;
+    volatile long pending_have;
+    volatile long pending_drain;
+    volatile long pending_met;
+    void *evt_callback;
+    void *evt_state;
 } IrisEncMft;
+
+static void enc_extract_seq_header(IrisEncMft *s, const uint8_t *bs, uint32_t len);
+static int  enc_ensure_io_buf(IrisEncMft *s, size_t payload_len);
+static void enc_generate_seq_header(IrisEncMft *s);
+static void enc_logf(const char *fmt, ...);
 
 static int enc_subtype_to_codec(const GUID *sub, uint32_t *out_codec) {
     if (guid_eq(sub, &MFVideoFormat_H264_g)) { *out_codec = IRIS_CODEC_H264; return 1; }
@@ -1688,6 +1756,7 @@ static int iris_enc_mft_ensure_session(IrisEncMft *self) {
 static HRESULT WINAPI EncMft_QueryInterface(IrisMft *raw, REFIID riid, void **ppv) {
     IrisEncMft *self = (IrisEncMft *)raw;
     if (!ppv) return E_POINTER;
+    enc_logf("QI %08lx-%04x\n", (unsigned long)riid->Data1, riid->Data2);
     if (guid_eq(riid, &IID_IUnknown_g) || guid_eq(riid, &IID_IMFTransform_g)) {
         *ppv = self;
         __atomic_fetch_add(&self->ref_cnt, 1, __ATOMIC_RELAXED);
@@ -1698,12 +1767,93 @@ static HRESULT WINAPI EncMft_QueryInterface(IrisMft *raw, REFIID riid, void **pp
         __atomic_fetch_add(&self->ref_cnt, 1, __ATOMIC_RELAXED);
         return S_OK;
     }
+    if (guid_eq(riid, &IID_IMFMediaEventGenerator_g)) {
+        *ppv = &self->event;
+        __atomic_fetch_add(&self->ref_cnt, 1, __ATOMIC_RELAXED);
+        return S_OK;
+    }
     *ppv = NULL;
     return E_NOINTERFACE;
+}
+static ULONG WINAPI EncMft_AddRef(IrisMft *raw);
+static ULONG WINAPI EncMft_Release(IrisMft *raw);
+static IrisEncMft *EncEvt_owner(void *p) { return ((IrisEncEvent *)p)->owner; }
+static HRESULT WINAPI EncEvt_QI(void *p, REFIID riid, void **ppv) {
+    return EncMft_QueryInterface((IrisMft *)EncEvt_owner(p), riid, ppv);
+}
+static ULONG WINAPI EncEvt_AddRef(void *p) { return EncMft_AddRef((IrisMft *)EncEvt_owner(p)); }
+static ULONG WINAPI EncEvt_Release(void *p) { return EncMft_Release((IrisMft *)EncEvt_owner(p)); }
+static HRESULT enc_take_event(IrisEncMft *s, void **ev) {
+    int32_t met = __atomic_exchange_n(&s->pending_met, 0, __ATOMIC_ACQ_REL);
+    enc_logf("GE take met=%ld\n", (long)met);
+    if (!met) return (HRESULT)0xC00D36B0;
+    HRESULT chr = MFCreateMediaEvent(met, NULL, S_OK, NULL, ev);
+    int32_t et = -1;
+    if (chr >= 0 && ev && *ev) {
+        ((HRESULT (WINAPI *)(void *, int32_t *))((void **)(*(void ***)*ev))[3])(*ev, &et);
+    }
+    enc_logf("take met=%ld type=%ld hr=0x%08lx\n", (long)met, (long)et, (unsigned long)chr);
+    return chr;
+}
+static void enc_invoke_callback(IrisEncMft *s) {
+    if (!s->evt_callback) return;
+    PFN_MFCreateAsyncResult pRes = dyn_MFCreateAsyncResult();
+    PFN_MFInvokeCallback pInv = dyn_MFInvokeCallback();
+    void *cb = s->evt_callback;
+    void *st = s->evt_state;
+    s->evt_callback = NULL;
+    s->evt_state = NULL;
+    if (pRes && pInv) {
+        void *ar = NULL;
+        if (pRes(NULL, cb, st, &ar) >= 0 && ar) {
+            (void)pInv(ar);
+            ((void (WINAPI *)(void *))((void **)(*(void ***)ar))[2])(ar);
+        }
+    }
+}
+static void enc_queue_event(IrisEncMft *s, int32_t met) {
+    if (!s) return;
+    __atomic_store_n(&s->pending_met, met, __ATOMIC_RELEASE);
+    enc_invoke_callback(s);
+}
+static HRESULT WINAPI EncEvt_GetEvent(void *p, DWORD flags, void **ev) {
+    IrisEncMft *s = EncEvt_owner(p);
+    enc_logf("GE enter flags=%lu pending=%ld\n", flags, (long)__atomic_load_n(&s->pending_met, __ATOMIC_ACQUIRE));
+    if (!ev) return E_POINTER;
+    if (flags & 1U) {
+        if (!__atomic_load_n(&s->pending_met, __ATOMIC_ACQUIRE)) return (HRESULT)0xC00D36B0;
+    } else {
+        while (!__atomic_load_n(&s->event_stop, __ATOMIC_ACQUIRE)) {
+            if (__atomic_load_n(&s->pending_met, __ATOMIC_ACQUIRE)) break;
+            Sleep(1);
+        }
+    }
+    return enc_take_event(s, ev);
+}
+static HRESULT WINAPI EncEvt_BeginGetEvent(void *p, void *cb, void *state) {
+    IrisEncMft *s = EncEvt_owner(p);
+    s->evt_callback = cb;
+    s->evt_state = state;
+    if (__atomic_load_n(&s->pending_met, __ATOMIC_ACQUIRE)) {
+        enc_invoke_callback(s);
+    }
+    return S_OK;
+}
+static HRESULT WINAPI EncEvt_EndGetEvent(void *p, void *ar, void **ev) {
+    (void)ar;
+    return enc_take_event(EncEvt_owner(p), ev);
+}
+static HRESULT WINAPI EncEvt_QueueEvent(void *p, int32_t met, const GUID *ext, HRESULT hr, void *attr) {
+    (void)ext; (void)hr; (void)attr;
+    enc_queue_event(EncEvt_owner(p), met);
+    return S_OK;
 }
 static ULONG WINAPI EncMft_AddRef(IrisMft *raw) {
     return (ULONG)__atomic_add_fetch(&((IrisEncMft *)raw)->ref_cnt, 1, __ATOMIC_RELAXED);
 }
+static const IMFMediaEventGeneratorVtbl g_EncEvtVtbl = {
+    EncEvt_QI, EncEvt_AddRef, EncEvt_Release, EncEvt_GetEvent, EncEvt_BeginGetEvent, EncEvt_EndGetEvent, EncEvt_QueueEvent
+};
 static ULONG WINAPI EncMft_Release(IrisMft *raw) {
     IrisEncMft *self = (IrisEncMft *)raw;
     long c = __atomic_sub_fetch(&self->ref_cnt, 1, __ATOMIC_ACQ_REL);
@@ -1711,15 +1861,33 @@ static ULONG WINAPI EncMft_Release(IrisMft *raw) {
         iris_enc_mft_close_session(self);
         mft_dev_close(self->h_dev);
         if (self->dxgi_mgr) self->dxgi_mgr->lpVtbl->Release(self->dxgi_mgr);
+        if (self->event_thread) {
+            __atomic_store_n(&self->event_stop, 1, __ATOMIC_RELEASE);
+            if (self->wake_event) SetEvent(self->wake_event);
+            WaitForSingleObject(self->event_thread, 2000);
+            CloseHandle(self->event_thread);
+            self->event_thread = NULL;
+        }
+        if (self->wake_event) { CloseHandle(self->wake_event); self->wake_event = NULL; }
         if (self->attrs) self->attrs->lpVtbl->Release(self->attrs);
+        if (self->event_queue) self->event_queue->lpVtbl->Release(self->event_queue);
         mft_free(self->io_buf);
         mft_free(self->out_bs);
+        mft_free(self->seq_hdr);
         mft_free(self);
     }
     return (ULONG)c;
 }
 static HRESULT WINAPI EncMft_GetAttributes(IrisMft *raw, void **p) {
-    return mft_get_or_create_attrs(&((IrisEncMft *)raw)->attrs, p);
+    HRESULT hr = mft_get_or_create_attrs(&((IrisEncMft *)raw)->attrs, p);
+    if (hr >= 0 && p && *p) {
+        IMFMediaType *a = (IMFMediaType *)*p;
+        if (a->lpVtbl->SetUINT32) {
+            a->lpVtbl->SetUINT32(a, &MF_SA_D3D11_AWARE_g, 0U);
+            a->lpVtbl->SetUINT32(a, &MF_TRANSFORM_ASYNC_g, 1U);
+        }
+    }
+    return hr;
 }
 
 /* ---- ICodecAPI Implementation for IrisEncMft (OBS / FFmpeg h264_mf / IMFSinkWriter) ---- */
@@ -2008,12 +2176,54 @@ static HRESULT WINAPI EncMft_GetOutputAvailableType(IrisMft *raw, DWORD id, DWOR
     if (s->bitrate_bps) {
         mt->lpVtbl->SetUINT32(mt, &MF_MT_AVG_BITRATE_g, s->bitrate_bps);
     }
+    if (s->codec == IRIS_CODEC_HEVC) {
+        mt->lpVtbl->SetUINT32(mt, &MF_MT_MPEG2_PROFILE_g, 1U /* Main */);
+        mt->lpVtbl->SetUINT32(mt, &MF_MT_MPEG2_LEVEL_g, 0U);
+    } else {
+        mt->lpVtbl->SetUINT32(mt, &MF_MT_MPEG2_PROFILE_g, 100U /* High */);
+        mt->lpVtbl->SetUINT32(mt, &MF_MT_MPEG2_LEVEL_g, 0U);
+    }
+    if (s->seq_hdr_len && s->seq_hdr && mt->lpVtbl->SetBlob) {
+        mt->lpVtbl->SetBlob(mt, &MF_MT_MPEG_SEQUENCE_HEADER_g, s->seq_hdr, s->seq_hdr_len);
+    }
     *pp = mt;
     return S_OK;
 #endif
 }
+static void enc_generate_seq_header(IrisEncMft *s) {
+    if (!s || s->seq_hdr_len || !s->width || !s->height) return;
+    if (!iris_enc_mft_ensure_session(s)) return;
+    uint32_t w = s->width, h = s->height;
+    size_t packed = (size_t)w * (size_t)h * 3U / 2U;
+    if (!enc_ensure_io_buf(s, packed)) { iris_enc_mft_close_session(s); return; }
+    IRIS_ENC_SUBMIT_REQ *req = (IRIS_ENC_SUBMIT_REQ *)s->io_buf;
+    memset(req, 0, sizeof(*req));
+    req->session_handle = s->session_handle;
+    req->timestamp_us   = 0ULL;
+    req->in_stride      = w;
+    req->in_scanline    = h;
+    req->in_bytes       = (uint32_t)packed;
+    uint8_t *pix = s->io_buf + sizeof(*req);
+    memset(pix, 0x10, (size_t)w * (size_t)h);
+    memset(pix + (size_t)w * (size_t)h, 0x80, (size_t)w * (size_t)h / 2U);
+    size_t req_sz = sizeof(*req) + packed;
+    DWORD ret = 0;
+    BOOL ok = mft_dev_ioctl(s->h_dev, IOCTL_IRIS_ENC_SUBMIT_FRAME,
+                            s->io_buf, (DWORD)req_sz, s->io_buf, (DWORD)s->io_cap, &ret);
+    if (ok && ret >= sizeof(IRIS_ENC_SUBMIT_RESP)) {
+        IRIS_ENC_SUBMIT_RESP *resp = (IRIS_ENC_SUBMIT_RESP *)s->io_buf;
+        if (resp->status == 0 && resp->out_bytes > 0U &&
+            ret >= sizeof(IRIS_ENC_SUBMIT_RESP) + resp->out_bytes) {
+            enc_extract_seq_header(s, s->io_buf + sizeof(IRIS_ENC_SUBMIT_RESP), resp->out_bytes);
+        }
+    }
+    iris_enc_mft_close_session(s);
+    s->have_bitstream = 0;
+}
+
 static HRESULT WINAPI EncMft_SetOutputType(IrisMft *raw, DWORD id, IMFMediaType *mt, DWORD flags) {
     IrisEncMft *s = (IrisEncMft *)raw;
+    enc_logf("SOT enter id=%lu flags=%lu\n", id, flags);
     if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
     if (!mt) { s->out_type_set = 0; iris_enc_mft_close_session(s); return S_OK; }
     GUID maj, sub;
@@ -2033,6 +2243,9 @@ static HRESULT WINAPI EncMft_SetOutputType(IrisMft *raw, DWORD id, IMFMediaType 
     if (w < 64U || h < 64U || w > 4096U || h > 2304U || (w & 1U) || (h & 1U)) return MF_E_INVALIDMEDIATYPE;
     if (flags & 1U /* MFT_SET_TYPE_TEST_ONLY */) return S_OK;
     iris_enc_mft_close_session(s);
+    mft_free(s->seq_hdr);
+    s->seq_hdr = NULL;
+    s->seq_hdr_len = 0U;
     s->codec  = codec;
     s->width  = w;
     s->height = h;
@@ -2057,10 +2270,13 @@ static HRESULT WINAPI EncMft_SetOutputType(IrisMft *raw, DWORD id, IMFMediaType 
     if (mt->lpVtbl->GetUINT32 && mt->lpVtbl->GetUINT32(mt, &MF_MT_MPEG2_LEVEL_g, &lvl) >= 0)
         s->level = enc_map_mf_level(codec, lvl);
     s->out_type_set = 1;
+    enc_generate_seq_header(s);
+    enc_logf("SOT ok codec=%u w=%u h=%u seq=%u\n", s->codec, s->width, s->height, s->seq_hdr_len);
     return S_OK;
 }
 static HRESULT WINAPI EncMft_SetInputType(IrisMft *raw, DWORD id, IMFMediaType *mt, DWORD flags) {
     IrisEncMft *s = (IrisEncMft *)raw;
+    enc_logf("SIT enter id=%lu flags=%lu\n", id, flags);
     if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
     if (!mt) {
         s->in_type_set = 0;
@@ -2115,6 +2331,7 @@ static HRESULT WINAPI EncMft_SetInputType(IrisMft *raw, DWORD id, IMFMediaType *
         s->profile = IRIS_ENC_DEFAULT_PARAM;
     }
     s->in_type_set      = 1;
+    enc_logf("SIT ok w=%u h=%u stride=%u p010=%d planar=%d\n", s->width, s->height, s->in_stride, s->in_is_p010, s->in_is_planar420);
     return S_OK;
 }
 static HRESULT WINAPI EncMft_GetInputCurrentType(IrisMft *raw, DWORD id, IMFMediaType **pp) {
@@ -2178,7 +2395,8 @@ static void enc_convert_planar420_to_nv12(uint8_t *dst_pix, const uint8_t *src, 
 
 /* Read NV12/P010/IYUV frame from IMFSample into s->io_buf + sizeof(IRIS_ENC_SUBMIT_REQ).
  * Returns S_OK with *out_in_bytes > 0 (or S_OK with *out_in_bytes == 0 for empty input). */
-static HRESULT enc_read_yuv_from_sample(IrisEncMft *s, IMFSample *sample,
+
+static void enc_logf(const char *fmt, ...) { (void)fmt; }static HRESULT enc_read_yuv_from_sample(IrisEncMft *s, IMFSample *sample,
                                         uint32_t *out_in_stride, uint32_t *out_in_scanline, uint32_t *out_in_bytes) {
     *out_in_stride = 0U;
     *out_in_scanline = 0U;
@@ -2387,8 +2605,12 @@ static HRESULT enc_read_yuv_from_sample(IrisEncMft *s, IMFSample *sample,
 
 static HRESULT WINAPI EncMft_ProcessMessage(IrisMft *raw, DWORD msg, uintptr_t param) {
     IrisEncMft *s = (IrisEncMft *)raw;
+    enc_logf("MSG %lx\n", msg);
     if (msg == QCOM_MFT_MESSAGE_SET_D3D_MANAGER) {
         return mft_set_d3d_manager(&s->dxgi_mgr, param);
+    }
+    if (msg == 0x10000000U /* NOTIFY_BEGIN_STREAMING */) {
+        enc_queue_event(s, 1 /* METransformNeedInput */);
     }
     if (msg == 0U /* MFT_MESSAGE_COMMAND_FLUSH */) {
         s->have_bitstream = 0;
@@ -2404,24 +2626,67 @@ static HRESULT WINAPI EncMft_ProcessMessage(IrisMft *raw, DWORD msg, uintptr_t p
             (void)mft_dev_ioctl(s->h_dev, IOCTL_IRIS_FLUSH_DRAIN, &req, sizeof(req), NULL, 0, &ret);
         }
     } else if (msg == 0x10000001U /* MFT_MESSAGE_NOTIFY_END_OF_STREAM */) {
+        /* Drain the encoder but keep any pending bitstream for ProcessOutput.
+         * SinkWriter/Finalize sends EOS before draining; closing the session here
+         * discards the last frame and makes Finalize report no samples. */
+        if (s->session_handle) {
+            WIN_IRIS_CLOSE_REQ req = { s->session_handle, 1U };
+            DWORD ret = 0;
+            (void)mft_dev_ioctl(s->h_dev, IOCTL_IRIS_FLUSH_DRAIN, &req, sizeof(req), NULL, 0, &ret);
+        }
+    } else if (msg == 0x10000003U /* MFT_MESSAGE_NOTIFY_END_STREAMING */) {
         iris_enc_mft_close_session(s);
     }
     return S_OK;
 }
+static void enc_extract_seq_header(IrisEncMft *s, const uint8_t *bs, uint32_t len) {
+    if (!s || !bs || len < 4U || s->seq_hdr_len) return;
+    uint8_t *out = (uint8_t *)mft_alloc(len);
+    if (!out) return;
+    uint32_t o = 0U, i = 0U;
+    while (i + 3U < len) {
+        uint32_t sc = 0U;
+        if (bs[i] == 0U && bs[i+1] == 0U && bs[i+2] == 0U && bs[i+3] == 1U) sc = 4U;
+        else if (bs[i] == 0U && bs[i+1] == 0U && bs[i+2] == 1U) sc = 3U;
+        if (!sc) { i++; continue; }
+        uint32_t hdr = i + sc;
+        if (hdr >= len) break;
+        uint32_t nal_type = (s->codec == IRIS_CODEC_HEVC) ? ((bs[hdr] >> 1) & 0x3fU) : (bs[hdr] & 0x1fU);
+        int keep = (s->codec == IRIS_CODEC_HEVC) ? (nal_type == 32U || nal_type == 33U || nal_type == 34U)
+                                                 : (nal_type == 7U || nal_type == 8U);
+        uint32_t j = hdr + 1U;
+        while (j + 3U < len) {
+            if (bs[j] == 0U && bs[j+1] == 0U && bs[j+2] == 0U && bs[j+3] == 1U) break;
+            if (bs[j] == 0U && bs[j+1] == 0U && bs[j+2] == 1U) break;
+            j++;
+        }
+        if (keep) {
+            uint32_t n = j - i;
+            if (o + n <= len) { memcpy(out + o, bs + i, n); o += n; }
+        }
+        i = j;
+    }
+    if (o) { s->seq_hdr = out; s->seq_hdr_len = o; }
+    else { mft_free(out); }
+}
+
 static HRESULT WINAPI EncMft_ProcessInput(IrisMft *raw, DWORD id, IMFSample *sample, DWORD flags) {
     (void)flags;
     IrisEncMft *s = (IrisEncMft *)raw;
+    enc_logf("PI enter have=%d\n", s->have_bitstream);
     if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
     if (!sample) return E_POINTER;
     if (!s->in_type_set || !s->out_type_set) return MF_E_TRANSFORM_TYPE_NOT_SET;
     if (s->have_bitstream) return MF_E_NOTACCEPTING;
-    if (!iris_enc_mft_ensure_session(s)) return E_FAIL;
+    if (!iris_enc_mft_ensure_session(s)) { enc_logf("PI ensure_session failed\n"); return E_FAIL; }
+    enc_logf("PI w=%u h=%u stride=%u p010=%d planar=%d have=%d\n", s->width, s->height, s->in_stride, s->in_is_p010, s->in_is_planar420, s->have_bitstream);
 
     LONGLONG ts = 0;
     (void)sample->lpVtbl->GetSampleTime(sample, &ts);
 
     uint32_t in_stride = 0U, in_scanline = 0U, in_bytes = 0U;
     HRESULT hr = enc_read_yuv_from_sample(s, sample, &in_stride, &in_scanline, &in_bytes);
+    enc_logf("read hr=0x%08x stride=%u scan=%u bytes=%u\n", (unsigned)hr, in_stride, in_scanline, in_bytes);
     if (hr < 0) return hr;
     if (in_bytes == 0U) return S_OK;
 
@@ -2440,7 +2705,7 @@ static HRESULT WINAPI EncMft_ProcessInput(IrisMft *raw, DWORD id, IMFSample *sam
     BOOL ok = mft_dev_ioctl(s->h_dev, IOCTL_IRIS_ENC_SUBMIT_FRAME,
                             s->io_buf, (DWORD)req_sz,
                             s->io_buf, (DWORD)s->io_cap, &ret_bytes);
-    if (!ok || ret_bytes < sizeof(IRIS_ENC_SUBMIT_RESP)) return E_FAIL;
+    if (!ok || ret_bytes < sizeof(IRIS_ENC_SUBMIT_RESP)) { enc_logf("submit fail ok=%d ret=%lu\n", ok, (unsigned long)ret_bytes); return E_FAIL; }
 
     IRIS_ENC_SUBMIT_RESP *resp = (IRIS_ENC_SUBMIT_RESP *)s->io_buf;
     if (resp->status < 0) return E_FAIL;
@@ -2457,6 +2722,8 @@ static HRESULT WINAPI EncMft_ProcessInput(IrisMft *raw, DWORD id, IMFSample *sam
         s->last_is_keyframe = resp->is_keyframe;
         s->frame_ts_100ns   = (int64_t)(resp->timestamp_us * 10ULL);
         s->have_bitstream   = 1;
+        if (!s->seq_hdr_len) enc_extract_seq_header(s, s->out_bs, s->out_bs_len);
+        enc_queue_event(s, 2 /* METransformHaveOutput */);
     }
     return S_OK;
 }
@@ -2465,6 +2732,7 @@ static HRESULT WINAPI EncMft_ProcessOutput(IrisMft *raw, DWORD flags, DWORD cnt,
     IrisEncMft *s = (IrisEncMft *)raw;
     if (!out || !status || cnt < 1U) return E_INVALIDARG;
     *status = 0U;
+    enc_logf("PO have=%d len=%u pSample=%p\n", s->have_bitstream, s->out_bs_len, (void*)out[0].pSample);
     if (!s->have_bitstream) return MF_E_TRANSFORM_NEED_MORE_INPUT;
     if (!out[0].pSample) return E_INVALIDARG;
 
@@ -2480,11 +2748,16 @@ static HRESULT WINAPI EncMft_ProcessOutput(IrisMft *raw, DWORD flags, DWORD cnt,
     buf->lpVtbl->Unlock(buf);
     buf->lpVtbl->Release(buf);
     (void)out[0].pSample->lpVtbl->SetSampleTime(out[0].pSample, s->frame_ts_100ns);
+    if (out[0].pSample->lpVtbl->SetSampleDuration) {
+        LONGLONG dur = s->fps ? (LONGLONG)(10000000ULL / (uint64_t)s->fps) : 333333LL;
+        (void)out[0].pSample->lpVtbl->SetSampleDuration(out[0].pSample, dur);
+    }
     if (s->last_is_keyframe && out[0].pSample->lpVtbl->SetUINT32) {
         (void)out[0].pSample->lpVtbl->SetUINT32(out[0].pSample, &MFSampleExtension_CleanPoint_g, 1U);
     }
     out[0].dwStatus   = 0U;
     s->have_bitstream = 0;
+    enc_queue_event(s, 1 /* METransformNeedInput */);
     return S_OK;
 }
 
@@ -2518,6 +2791,16 @@ static IrisEncMft *iris_enc_mft_create(void) {
     m->bitrate_mode   = IRIS_ENC_RC_VBR;
     m->rc_mode_mf     = 2U; /* eAVEncCommonRateControlMode_UnconstrainedVBR */
     m->quality        = 70U;
+    m->event.lpVtbl   = &g_EncEvtVtbl;
+    m->event.owner    = m;
+    m->event_queue    = NULL;
+    {
+        PFN_MFCreateEventQueue pQ = (PFN_MFCreateEventQueue)dyn_MFCreateEventQueue();
+        if (pQ) (void)pQ((void **)&m->event_queue);
+        m->wake_event = CreateEventW(NULL, 0, 0, NULL);
+        m->event_stop = 0;
+        m->event_thread = NULL;
+    }
     m->low_latency    = 1;
     m->profile        = IRIS_ENC_DEFAULT_PARAM;
     m->level          = IRIS_ENC_DEFAULT_PARAM;
